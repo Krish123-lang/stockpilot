@@ -2,7 +2,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 from apps.procurement.models import (GoodsReceipt,GoodsReceiptItem, PurchaseOrder,PurchaseOrderItem,PurchaseOrderSequence,Supplier)
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from django.db.models import Sum
 from apps.inventory.models import StockMovement
 from apps.inventory.services import (apply_stock_movement,get_or_create_inventory_balance,validate_inventory_quantity)
@@ -10,6 +10,7 @@ from apps.organizations.models import Membership
 import hashlib
 import json
 from django.db import IntegrityError
+from apps.products.models import ProductVariant
 
 @transaction.atomic
 def submit_purchase_order(purchase_order_id):
@@ -348,3 +349,89 @@ def receive_purchase_order( *, purchase_order_id, received_by, items, supplier_r
         return receipt, True
 
     return receipt
+
+@transaction.atomic
+def create_purchase_order( *, organization, created_by, supplier_id, items, expected_delivery_date=None, notes=""):
+    # 1. Validate organization and creator.
+    if not organization.is_active:
+        raise ValidationError("Organization is inactive.")
+
+    if not created_by.is_active:
+        raise ValidationError("User account is inactive.")
+
+    membership = Membership.objects.filter( organization=organization, user=created_by, is_active=True,).first()
+
+    if membership is None:
+        raise ValidationError("User is not an active member of this organization.")
+
+    if membership.role not in [ Membership.Role.OWNER, Membership.Role.MANAGER,]:
+        raise ValidationError("Only owners and managers can create purchase orders.")
+
+    # 2. Validate supplier.
+    try:
+        supplier = Supplier.objects.select_for_update().get( id=supplier_id, organization=organization, is_active=True,)
+    except Supplier.DoesNotExist:
+        raise ValidationError("Supplier does not exist, is inactive, or does not belong ""to this organization.")
+
+    # 3. Validate item collection.
+    if not isinstance(items, list) or not items:
+        raise ValidationError( "A purchase order must contain at least one item.")
+
+    variant_ids = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValidationError("Invalid purchase order item.")
+
+        variant_id = item.get("variant_id")
+
+        if not variant_id:
+            raise ValidationError("Each item requires a variant.")
+
+        variant_ids.append(variant_id)
+
+    if len(variant_ids) != len(set(variant_ids)):
+        raise ValidationError( "A product variant cannot appear twice in one purchase order.")
+
+    # 4. Lock and validate variants.
+    variants = ProductVariant.objects.select_for_update().filter( id__in=variant_ids, organization=organization, is_active=True,)
+
+    variants_by_id = { variant.id: variant for variant in variants}
+
+    if len(variants_by_id) != len(variant_ids):
+        raise ValidationError(
+            "One or more variants do not exist, are inactive, or "
+            "do not belong to this organization."
+        )
+
+    # 5. Validate and normalize item values.
+    validated_items = []
+
+    for item in items:
+        try:
+            quantity = Decimal(str(item["quantity_ordered"]))
+            unit_cost = Decimal(str(item["unit_cost"]))
+        except (KeyError, TypeError, ValueError, InvalidOperation):
+            raise ValidationError( "Each item requires a valid quantity and unit cost." )
+
+        if not quantity.is_finite() or quantity <= Decimal("0"):
+            raise ValidationError( "Quantity ordered must be greater than zero." )
+
+        if not unit_cost.is_finite() or unit_cost < Decimal("0"):
+            raise ValidationError( "Unit cost cannot be negative." )
+
+        validated_items.append({ "variant": variants_by_id[item["variant_id"]], "quantity_ordered": quantity, "unit_cost": unit_cost,})
+
+    # 6. Create the draft purchase order.
+    purchase_order = PurchaseOrder( organization=organization, supplier=supplier, created_by=created_by, status=PurchaseOrder.Status.DRAFT, order_number=None, submitted_at=None, ordered_at=None, expected_delivery_date=expected_delivery_date, notes=notes,)
+
+    purchase_order.full_clean()
+    purchase_order.save()
+
+    # 7. Create all purchase order items.
+    for item_data in validated_items:
+        purchase_order_item = PurchaseOrderItem( purchase_order=purchase_order, variant=item_data["variant"], quantity_ordered=item_data["quantity_ordered"], unit_cost=item_data["unit_cost"], )
+        purchase_order_item.full_clean()
+        purchase_order_item.save()
+
+    return purchase_order

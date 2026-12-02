@@ -90,3 +90,27 @@ class PurchaseOrderDetailSerializer(PurchaseOrderListSerializer):
     class Meta(PurchaseOrderListSerializer.Meta):
         fields = [ *PurchaseOrderListSerializer.Meta.fields, "ordered_at", "submitted_at", "notes", "items", "updated_at",]
         read_only_fields = fields
+
+
+class PurchaseOrderCreateItemSerializer(serializers.Serializer):
+    variant_id = serializers.UUIDField()
+    quantity_ordered = serializers.DecimalField( max_digits=14, decimal_places=3, min_value=Decimal("0.001"), )
+    unit_cost = serializers.DecimalField( max_digits=14, decimal_places=2, min_value=Decimal("0.00"),)
+
+
+class PurchaseOrderCreateSerializer(serializers.Serializer):
+    supplier_id = serializers.UUIDField()
+    expected_delivery_date = serializers.DateField( required=False, allow_null=True,)
+    notes = serializers.CharField( required=False, allow_blank=True, default="", )
+    items = PurchaseOrderCreateItemSerializer( many=True, allow_empty=False,)
+
+    def validate_items(self, items):
+        variant_ids = [ item["variant_id"] for item in items ]
+
+        if len(variant_ids) != len(set(variant_ids)):
+            raise serializers.ValidationError(
+                "A product variant cannot appear twice "
+                "in one purchase order."
+            )
+
+        return items

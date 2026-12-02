@@ -6,13 +6,12 @@ from rest_framework.response import Response
 from apps.organizations.models import Membership
 from apps.organizations.permissions import ( IsActiveOrganizationMember, HasOrganizationRole)
 from apps.procurement.models import PurchaseOrder, PurchaseOrderItem
-from apps.procurement.serializers import ( GoodsReceiptCreateSerializer, GoodsReceiptResponseSerializer)
-from apps.procurement.services import receive_purchase_order
+from apps.procurement.services import receive_purchase_order, create_purchase_order
 from django.db.models import Q, Prefetch
-from rest_framework import mixins, status
+from rest_framework import mixins, status, viewsets
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.viewsets import GenericViewSet
-from apps.procurement.serializers import ( PurchaseOrderListSerializer, PurchaseOrderDetailSerializer)
+from apps.procurement.serializers import ( PurchaseOrderListSerializer, PurchaseOrderDetailSerializer, PurchaseOrderCreateSerializer,  GoodsReceiptCreateSerializer, GoodsReceiptResponseSerializer)
 
 class GoodsReceiptViewSet(viewsets.GenericViewSet):
     permission_classes = [ IsAuthenticated, IsActiveOrganizationMember, HasOrganizationRole, ]
@@ -83,42 +82,95 @@ class PurchaseOrderPagination(PageNumberPagination):
     page_size_query_param = "page_size"
     max_page_size = 100
 
-class PurchaseOrderViewSet( mixins.ListModelMixin, mixins.RetrieveModelMixin, GenericViewSet):
-    permission_classes = [ IsAuthenticated, IsActiveOrganizationMember, HasOrganizationRole,]
+
+class PurchaseOrderViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    GenericViewSet,
+):
+    permission_classes = [
+        IsAuthenticated,
+        IsActiveOrganizationMember,
+        HasOrganizationRole,
+    ]
+
     pagination_class = PurchaseOrderPagination
+
     role_permissions = {
-        "list": ["OWNER", "MANAGER", "SALES", "INVENTORY"],
-        "retrieve": ["OWNER", "MANAGER", "SALES", "INVENTORY"],
+        "list": [
+            Membership.Role.OWNER,
+            Membership.Role.MANAGER,
+            Membership.Role.SALES,
+            Membership.Role.INVENTORY,
+        ],
+        "retrieve": [
+            Membership.Role.OWNER,
+            Membership.Role.MANAGER,
+            Membership.Role.SALES,
+            Membership.Role.INVENTORY,
+        ],
+        "create": [
+            Membership.Role.OWNER,
+            Membership.Role.MANAGER,
+        ],
     }
 
+    @property
+    def organization(self):
+        return self.request.organization_membership.organization
+
     def get_queryset(self):
-        queryset = (PurchaseOrder.objects.filter( organization_id=self.kwargs["organization_id"],).select_related("supplier", "created_by"))
+        queryset = (
+            PurchaseOrder.objects
+            .filter(
+                organization_id=self.kwargs["organization_id"],
+            )
+            .select_related("supplier", "created_by")
+        )
 
         if self.action == "list":
-            # The list serializer calculates total_amount from items.
             queryset = queryset.prefetch_related("items")
 
             status_filter = self.request.query_params.get("status")
+
             if status_filter:
                 queryset = queryset.filter(status=status_filter)
 
             search = self.request.query_params.get("search")
+
             if search:
-                queryset = queryset.filter( Q(order_number__icontains=search) | Q(supplier__name__icontains=search))
+                queryset = queryset.filter(
+                    Q(order_number__icontains=search)
+                    | Q(supplier__name__icontains=search)
+                )
 
         elif self.action == "retrieve":
-            queryset = queryset.prefetch_related( Prefetch( "items", queryset=( PurchaseOrderItem.objects .select_related("variant", "variant__product")),) )
+            queryset = queryset.prefetch_related(
+                Prefetch(
+                    "items",
+                    queryset=(
+                        PurchaseOrderItem.objects
+                        .select_related("variant", "variant__product")
+                    ),
+                )
+            )
 
         return queryset
 
     def get_serializer_class(self):
+        if self.action == "create":
+            return PurchaseOrderCreateSerializer
+
         if self.action == "retrieve":
             return PurchaseOrderDetailSerializer
 
         return PurchaseOrderListSerializer
 
     def list(self, request, *args, **kwargs):
-        allowed_statuses = { choice[0] for choice in PurchaseOrder.Status.choices}
+        allowed_statuses = {
+            choice[0]
+            for choice in PurchaseOrder.Status.choices
+        }
 
         status_filter = request.query_params.get("status")
 
@@ -134,3 +186,54 @@ class PurchaseOrderViewSet( mixins.ListModelMixin, mixins.RetrieveModelMixin, Ge
             )
 
         return super().list(request, *args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        input_serializer = self.get_serializer(data=request.data)
+        input_serializer.is_valid(raise_exception=True)
+
+        validated_data = input_serializer.validated_data
+
+        try:
+            purchase_order = create_purchase_order(
+                organization=self.organization,
+                created_by=request.user,
+                supplier_id=validated_data["supplier_id"],
+                items=validated_data["items"],
+                expected_delivery_date=validated_data.get(
+                    "expected_delivery_date"
+                ),
+                notes=validated_data.get("notes", ""),
+            )
+
+        except DjangoValidationError as exc:
+            raise DRFValidationError(exc.messages)
+
+        # Load related objects for the response.
+        purchase_order = (
+            PurchaseOrder.objects
+            .filter(
+                id=purchase_order.id,
+                organization=self.organization,
+            )
+            .select_related("supplier", "created_by")
+            .prefetch_related(
+                Prefetch(
+                    "items",
+                    queryset=(
+                        PurchaseOrderItem.objects
+                        .select_related("variant", "variant__product")
+                    ),
+                )
+            )
+            .get()
+        )
+
+        response_serializer = PurchaseOrderDetailSerializer(
+            purchase_order,
+            context=self.get_serializer_context(),
+        )
+
+        return Response(
+            response_serializer.data,
+            status=status.HTTP_201_CREATED,
+        )

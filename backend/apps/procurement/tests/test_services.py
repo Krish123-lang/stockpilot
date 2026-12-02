@@ -14,10 +14,10 @@ from django.db import transaction
 from django.test import TestCase
 from django.utils import timezone
 
-from apps.organizations.models import Organization
+from apps.organizations.models import Organization, Membership
 from apps.products.models import Product, ProductVariant
 from apps.procurement.models import (PurchaseOrder,PurchaseOrderItem,PurchaseOrderSequence,Supplier)
-from apps.procurement.services import submit_purchase_order
+from apps.procurement.services import submit_purchase_order, create_purchase_order
 
 
 User = get_user_model()
@@ -327,6 +327,349 @@ class PurchaseOrderSubmissionTests(TestCase):
         self.add_item(purchase_order)
 
         submit_purchase_order(purchase_order.id)
+
+        self.assertFalse(
+            InventoryBalance.objects.filter(
+                organization=self.org_a,
+                variant=self.variant_a,
+            ).exists()
+        )
+
+class PurchaseOrderCreationTests(TestCase):
+
+    def setUp(self):
+        self.owner = User.objects.create_user(
+            email="creation-owner@example.com",
+            password="test-password",
+        )
+
+        self.manager = User.objects.create_user(
+            email="creation-manager@example.com",
+            password="test-password",
+        )
+
+        self.sales_user = User.objects.create_user(
+            email="creation-sales@example.com",
+            password="test-password",
+        )
+
+        self.org_a = Organization.objects.create(
+            name="Creation Organization A",
+            slug="creation-organization-a",
+        )
+
+        self.org_b = Organization.objects.create(
+            name="Creation Organization B",
+            slug="creation-organization-b",
+        )
+
+        Membership.objects.create(
+            organization=self.org_a,
+            user=self.owner,
+            role=Membership.Role.OWNER,
+            is_active=True,
+        )
+
+        Membership.objects.create(
+            organization=self.org_a,
+            user=self.manager,
+            role=Membership.Role.MANAGER,
+            is_active=True,
+        )
+
+        Membership.objects.create(
+            organization=self.org_a,
+            user=self.sales_user,
+            role=Membership.Role.SALES,
+            is_active=True,
+        )
+
+        self.supplier_a = Supplier.objects.create(
+            organization=self.org_a,
+            name="Creation Supplier A",
+            is_active=True,
+        )
+
+        self.product_a = Product.objects.create(
+            organization=self.org_a,
+            name="Creation Product A",
+        )
+
+        self.variant_a = ProductVariant.objects.create(
+            organization=self.org_a,
+            product=self.product_a,
+            name="Variant A",
+            sku="CREATE-A",
+            cost_price=Decimal("100.00"),
+            selling_price=Decimal("150.00"),
+            is_active=True,
+        )
+
+        self.variant_b = ProductVariant.objects.create(
+            organization=self.org_a,
+            product=self.product_a,
+            name="Variant B",
+            sku="CREATE-B",
+            cost_price=Decimal("200.00"),
+            selling_price=Decimal("250.00"),
+            is_active=True,
+        )
+
+    def valid_items(self):
+        return [
+            {
+                "variant_id": self.variant_a.id,
+                "quantity_ordered": Decimal("10.000"),
+                "unit_cost": Decimal("100.00"),
+            }
+        ]
+
+    def create_order(self, user=None, items=None):
+        return create_purchase_order(
+            organization=self.org_a,
+            created_by=user or self.owner,
+            supplier_id=self.supplier_a.id,
+            items=items if items is not None else self.valid_items(),
+        )
+
+    def test_owner_can_create_draft_purchase_order(self):
+        purchase_order = self.create_order()
+
+        self.assertEqual(
+            purchase_order.status,
+            PurchaseOrder.Status.DRAFT,
+        )
+        self.assertIsNone(purchase_order.order_number)
+        self.assertIsNone(purchase_order.submitted_at)
+        self.assertIsNone(purchase_order.ordered_at)
+
+        self.assertEqual(purchase_order.items.count(), 1)
+
+    def test_manager_can_create_draft_purchase_order(self):
+        purchase_order = self.create_order(user=self.manager)
+
+        self.assertEqual(
+            purchase_order.status,
+            PurchaseOrder.Status.DRAFT,
+        )
+
+    def test_sales_user_cannot_create_purchase_order(self):
+        with self.assertRaises(ValidationError):
+            self.create_order(user=self.sales_user)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_user_without_membership_cannot_create_purchase_order(self):
+        outsider = User.objects.create_user(
+            email="outsider@example.com",
+            password="test-password",
+        )
+
+        with self.assertRaises(ValidationError):
+            self.create_order(user=outsider)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_inactive_membership_cannot_create_purchase_order(self):
+        membership = Membership.objects.get(
+            organization=self.org_a,
+            user=self.owner,
+        )
+        membership.is_active = False
+        membership.save(update_fields=["is_active"])
+
+        with self.assertRaises(ValidationError):
+            self.create_order()
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_inactive_supplier_is_rejected(self):
+        self.supplier_a.is_active = False
+        self.supplier_a.save(update_fields=["is_active"])
+
+        with self.assertRaises(ValidationError):
+            self.create_order()
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_supplier_from_another_organization_is_rejected(self):
+        supplier_b = Supplier.objects.create(
+            organization=self.org_b,
+            name="Foreign Supplier",
+        )
+
+        with self.assertRaises(ValidationError):
+            create_purchase_order(
+                organization=self.org_a,
+                created_by=self.owner,
+                supplier_id=supplier_b.id,
+                items=self.valid_items(),
+            )
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_foreign_organization_variant_is_rejected(self):
+        product_b = Product.objects.create(
+            organization=self.org_b,
+            name="Foreign Product",
+        )
+
+        variant_b = ProductVariant.objects.create(
+            organization=self.org_b,
+            product=product_b,
+            name="Foreign Variant",
+            sku="FOREIGN-A",
+            cost_price=Decimal("100.00"),
+            selling_price=Decimal("150.00"),
+        )
+
+        items = [{
+            "variant_id": variant_b.id,
+            "quantity_ordered": Decimal("2.000"),
+            "unit_cost": Decimal("100.00"),
+        }]
+
+        with self.assertRaises(ValidationError):
+            self.create_order(items=items)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_inactive_variant_is_rejected(self):
+        self.variant_a.is_active = False
+        self.variant_a.save(update_fields=["is_active"])
+
+        with self.assertRaises(ValidationError):
+            self.create_order()
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_empty_items_are_rejected(self):
+        with self.assertRaises(ValidationError):
+            self.create_order(items=[])
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_duplicate_variants_are_rejected(self):
+        items = self.valid_items() * 2
+
+        with self.assertRaises(ValidationError):
+            self.create_order(items=items)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_zero_quantity_is_rejected(self):
+        items = self.valid_items()
+        items[0]["quantity_ordered"] = Decimal("0.000")
+
+        with self.assertRaises(ValidationError):
+            self.create_order(items=items)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_negative_quantity_is_rejected(self):
+        items = self.valid_items()
+        items[0]["quantity_ordered"] = Decimal("-1.000")
+
+        with self.assertRaises(ValidationError):
+            self.create_order(items=items)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_negative_unit_cost_is_rejected(self):
+        items = self.valid_items()
+        items[0]["unit_cost"] = Decimal("-1.00")
+
+        with self.assertRaises(ValidationError):
+            self.create_order(items=items)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_zero_unit_cost_is_allowed(self):
+        items = self.valid_items()
+        items[0]["unit_cost"] = Decimal("0.00")
+
+        purchase_order = self.create_order(items=items)
+
+        self.assertEqual(
+            purchase_order.items.first().unit_cost,
+            Decimal("0.00"),
+        )
+
+    def test_multiple_items_can_be_created(self):
+        items = self.valid_items() + [{
+            "variant_id": self.variant_b.id,
+            "quantity_ordered": Decimal("5.000"),
+            "unit_cost": Decimal("200.00"),
+        }]
+
+        purchase_order = self.create_order(items=items)
+
+        self.assertEqual(purchase_order.items.count(), 2)
+
+    def test_failed_item_creation_rolls_back_entire_order(self):
+        items = self.valid_items() + [{
+            "variant_id": self.variant_b.id,
+            "quantity_ordered": Decimal("5.000"),
+            "unit_cost": Decimal("200.00"),
+        }]
+
+        with patch.object(
+            PurchaseOrderItem,
+            "save",
+            side_effect=[
+                None,
+                RuntimeError("Simulated item save failure"),
+            ],
+        ):
+            with self.assertRaises(RuntimeError):
+                self.create_order(items=items)
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+        self.assertEqual(PurchaseOrderItem.objects.count(), 0)
+
+    def test_creation_does_not_change_inventory(self):
+        balance = InventoryBalance.objects.create(
+            organization=self.org_a,
+            variant=self.variant_a,
+            quantity_on_hand=Decimal("12.000"),
+            quantity_damaged=Decimal("2.000"),
+        )
+
+        initial_movements = StockMovement.objects.filter(
+            organization=self.org_a,
+            variant=self.variant_a,
+        ).count()
+
+        self.create_order()
+
+        balance.refresh_from_db()
+
+        self.assertEqual(
+            balance.quantity_on_hand,
+            Decimal("12.000"),
+        )
+        self.assertEqual(
+            balance.quantity_damaged,
+            Decimal("2.000"),
+        )
+
+        self.assertEqual(
+            StockMovement.objects.filter(
+                organization=self.org_a,
+                variant=self.variant_a,
+            ).count(),
+            initial_movements,
+        )
+
+    def test_creation_does_not_create_inventory_balance(self):
+        self.assertFalse(
+            InventoryBalance.objects.filter(
+                organization=self.org_a,
+                variant=self.variant_a,
+            ).exists()
+        )
+
+        self.create_order()
 
         self.assertFalse(
             InventoryBalance.objects.filter(

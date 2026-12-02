@@ -792,3 +792,424 @@ class PurchaseOrderRetrievalAPITests(APITestCase):
             response.status_code,
             status.HTTP_404_NOT_FOUND,
         )
+
+
+class PurchaseOrderCreationAPITests(APITestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="po-creator@example.com",
+            password="TestPassword123!",
+        )
+
+        self.organization = Organization.objects.create(
+            name="PO Creation Electronics",
+            slug="po-creation-electronics",
+        )
+
+        self.membership = Membership.objects.create(
+            organization=self.organization,
+            user=self.user,
+            role=Membership.Role.OWNER,
+        )
+
+        self.supplier = Supplier.objects.create(
+            organization=self.organization,
+            name="Creation Supplier",
+        )
+
+        self.product = Product.objects.create(
+            organization=self.organization,
+            name="Creation Laptop",
+        )
+
+        self.variant = ProductVariant.objects.create(
+            organization=self.organization,
+            product=self.product,
+            name="Creation Laptop 16GB",
+            sku="CREATE-LAPTOP-001",
+            unit=ProductVariant.Unit.PIECE,
+            cost_price=Decimal("50000.00"),
+            selling_price=Decimal("60000.00"),
+        )
+
+        self.url = reverse(
+            "purchase-order-list",
+            kwargs={"organization_id": self.organization.id},
+        )
+
+        self.payload = {
+            "supplier_id": str(self.supplier.id),
+            "expected_delivery_date": "2026-12-10",
+            "notes": "December electronics stock",
+            "items": [
+                {
+                    "variant_id": str(self.variant.id),
+                    "quantity_ordered": "10.000",
+                    "unit_cost": "50000.00",
+                }
+            ],
+        }
+
+        self.client.force_authenticate(user=self.user)
+
+    def test_owner_can_create_purchase_order(self):
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_201_CREATED,
+        )
+
+        self.assertEqual(
+            response.data["status"],
+            PurchaseOrder.Status.DRAFT,
+        )
+
+        self.assertIsNone(response.data["order_number"])
+        self.assertIsNone(response.data["ordered_at"])
+        self.assertIsNone(response.data["submitted_at"])
+
+        self.assertEqual(
+            Decimal(str(response.data["total_amount"])),
+            Decimal("500000.00"),
+        )
+
+        self.assertEqual(len(response.data["items"]), 1)
+
+        self.assertEqual(
+            PurchaseOrder.objects.filter(
+                organization=self.organization
+            ).count(),
+            1,
+        )
+
+    def test_manager_can_create_purchase_order(self):
+        self.membership.role = Membership.Role.MANAGER
+        self.membership.save(update_fields=["role"])
+
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_201_CREATED,
+        )
+
+    def test_sales_and_inventory_cannot_create_purchase_order(self):
+        for role in [
+            Membership.Role.SALES,
+            Membership.Role.INVENTORY,
+        ]:
+            with self.subTest(role=role):
+                self.membership.role = role
+                self.membership.save(update_fields=["role"])
+
+                response = self.client.post(
+                    self.url,
+                    self.payload,
+                    format="json",
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_403_FORBIDDEN,
+                )
+
+    def test_unauthenticated_user_cannot_create_purchase_order(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format="json",
+        )
+
+        self.assertIn(
+            response.status_code,
+            [
+                status.HTTP_401_UNAUTHORIZED,
+                status.HTTP_403_FORBIDDEN,
+            ],
+        )
+
+    def test_inactive_membership_cannot_create_purchase_order(self):
+        self.membership.is_active = False
+        self.membership.save(update_fields=["is_active"])
+
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_foreign_organization_supplier_is_rejected(self):
+        other_organization = Organization.objects.create(
+            name="Other Electronics",
+            slug="other-electronics",
+        )
+
+        other_supplier = Supplier.objects.create(
+            organization=other_organization,
+            name="Foreign Supplier",
+        )
+
+        payload = {
+            **self.payload,
+            "supplier_id": str(other_supplier.id),
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_foreign_organization_variant_is_rejected(self):
+        other_organization = Organization.objects.create(
+            name="Other Variant Electronics",
+            slug="other-variant-electronics",
+        )
+
+        other_product = Product.objects.create(
+            organization=other_organization,
+            name="Foreign Laptop",
+        )
+
+        other_variant = ProductVariant.objects.create(
+            organization=other_organization,
+            product=other_product,
+            name="Foreign Laptop Variant",
+            sku="FOREIGN-LAPTOP-001",
+            unit=ProductVariant.Unit.PIECE,
+            cost_price=Decimal("40000.00"),
+            selling_price=Decimal("50000.00"),
+        )
+
+        payload = {
+            **self.payload,
+            "items": [
+                {
+                    **self.payload["items"][0],
+                    "variant_id": str(other_variant.id),
+                }
+            ],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_duplicate_variants_are_rejected(self):
+        payload = {
+            **self.payload,
+            "items": [
+                self.payload["items"][0],
+                self.payload["items"][0],
+            ],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_empty_items_are_rejected(self):
+        payload = {
+            **self.payload,
+            "items": [],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_invalid_quantity_is_rejected(self):
+        for quantity in ["0.000", "-1.000"]:
+            with self.subTest(quantity=quantity):
+                payload = {
+                    **self.payload,
+                    "items": [
+                        {
+                            **self.payload["items"][0],
+                            "quantity_ordered": quantity,
+                        }
+                    ],
+                }
+
+                response = self.client.post(
+                    self.url,
+                    payload,
+                    format="json",
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    status.HTTP_400_BAD_REQUEST,
+                )
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_negative_unit_cost_is_rejected(self):
+        payload = {
+            **self.payload,
+            "items": [
+                {
+                    **self.payload["items"][0],
+                    "unit_cost": "-1.00",
+                }
+            ],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(PurchaseOrder.objects.count(), 0)
+
+    def test_zero_unit_cost_is_allowed(self):
+        payload = {
+            **self.payload,
+            "items": [
+                {
+                    **self.payload["items"][0],
+                    "unit_cost": "0.00",
+                }
+            ],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_201_CREATED,
+        )
+
+        self.assertEqual(
+            Decimal(str(response.data["total_amount"])),
+            Decimal("0.00"),
+        )
+
+    def test_multiple_items_are_created(self):
+        second_variant = ProductVariant.objects.create(
+            organization=self.organization,
+            product=self.product,
+            name="Creation Laptop 32GB",
+            sku="CREATE-LAPTOP-002",
+            unit=ProductVariant.Unit.PIECE,
+            cost_price=Decimal("60000.00"),
+            selling_price=Decimal("70000.00"),
+        )
+
+        payload = {
+            **self.payload,
+            "items": [
+                self.payload["items"][0],
+                {
+                    "variant_id": str(second_variant.id),
+                    "quantity_ordered": "2.000",
+                    "unit_cost": "60000.00",
+                },
+            ],
+        }
+
+        response = self.client.post(
+            self.url,
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_201_CREATED,
+        )
+
+        self.assertEqual(len(response.data["items"]), 2)
+
+        self.assertEqual(
+            Decimal(str(response.data["total_amount"])),
+            Decimal("620000.00"),
+        )
+
+        self.assertEqual(PurchaseOrderItem.objects.count(), 2)
+
+    def test_creating_draft_does_not_modify_inventory(self):
+        balance_count_before = InventoryBalance.objects.count()
+        movement_count_before = StockMovement.objects.count()
+
+        response = self.client.post(
+            self.url,
+            self.payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_201_CREATED,
+        )
+
+        self.assertEqual(
+            InventoryBalance.objects.count(),
+            balance_count_before,
+        )
+
+        self.assertEqual(
+            StockMovement.objects.count(),
+            movement_count_before,
+        )
