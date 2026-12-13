@@ -6,12 +6,12 @@ from rest_framework.response import Response
 from apps.organizations.models import Membership
 from apps.organizations.permissions import ( IsActiveOrganizationMember, HasOrganizationRole)
 from apps.procurement.models import PurchaseOrder, PurchaseOrderItem
-from apps.procurement.services import receive_purchase_order, create_purchase_order
+from apps.procurement.services import receive_purchase_order, create_purchase_order, update_draft_purchase_order
 from django.db.models import Q, Prefetch
 from rest_framework import mixins, status, viewsets
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.viewsets import GenericViewSet
-from apps.procurement.serializers import ( PurchaseOrderListSerializer, PurchaseOrderDetailSerializer, PurchaseOrderCreateSerializer,  GoodsReceiptCreateSerializer, GoodsReceiptResponseSerializer)
+from apps.procurement.serializers import ( PurchaseOrderListSerializer, PurchaseOrderDetailSerializer, PurchaseOrderCreateSerializer,  GoodsReceiptCreateSerializer, GoodsReceiptResponseSerializer, PurchaseOrderUpdateSerializer)
 
 class GoodsReceiptViewSet(viewsets.GenericViewSet):
     permission_classes = [ IsAuthenticated, IsActiveOrganizationMember, HasOrganizationRole, ]
@@ -86,6 +86,7 @@ class PurchaseOrderPagination(PageNumberPagination):
 class PurchaseOrderViewSet(
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
+    mixins.UpdateModelMixin,
     GenericViewSet,
 ):
     permission_classes = [
@@ -110,6 +111,10 @@ class PurchaseOrderViewSet(
             Membership.Role.INVENTORY,
         ],
         "create": [
+            Membership.Role.OWNER,
+            Membership.Role.MANAGER,
+        ],
+        "partial_update": [
             Membership.Role.OWNER,
             Membership.Role.MANAGER,
         ],
@@ -160,6 +165,9 @@ class PurchaseOrderViewSet(
     def get_serializer_class(self):
         if self.action == "create":
             return PurchaseOrderCreateSerializer
+
+        if self.action == "partial_update":
+            return PurchaseOrderUpdateSerializer
 
         if self.action == "retrieve":
             return PurchaseOrderDetailSerializer
@@ -236,4 +244,56 @@ class PurchaseOrderViewSet(
         return Response(
             response_serializer.data,
             status=status.HTTP_201_CREATED,
+        )
+
+    def partial_update(self, request, *args, **kwargs):
+        # Retrieve the PO through the tenant-scoped queryset.
+        purchase_order = self.get_object()
+
+        # Validate the incoming PATCH data.
+        input_serializer = self.get_serializer(
+            data=request.data,
+            partial=True,
+        )
+        input_serializer.is_valid(raise_exception=True)
+
+        try:
+            updated_purchase_order = update_draft_purchase_order(
+                organization=self.organization,
+                purchase_order_id=purchase_order.id,
+                updated_by=request.user,
+                validated_data=input_serializer.validated_data,
+            )
+
+        except DjangoValidationError as exc:
+            raise DRFValidationError(exc.messages)
+
+        # Reload related objects for the response.
+        updated_purchase_order = (
+            PurchaseOrder.objects
+            .filter(
+                id=updated_purchase_order.id,
+                organization=self.organization,
+            )
+            .select_related("supplier", "created_by")
+            .prefetch_related(
+                Prefetch(
+                    "items",
+                    queryset=(
+                        PurchaseOrderItem.objects
+                        .select_related("variant", "variant__product")
+                    ),
+                )
+            )
+            .get()
+        )
+
+        response_serializer = PurchaseOrderDetailSerializer(
+            updated_purchase_order,
+            context=self.get_serializer_context(),
+        )
+
+        return Response(
+            response_serializer.data,
+            status=status.HTTP_200_OK,
         )

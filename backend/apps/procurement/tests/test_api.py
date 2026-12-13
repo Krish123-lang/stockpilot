@@ -8,6 +8,7 @@ from apps.products.models import Product, ProductVariant
 from apps.inventory.models import InventoryBalance, StockMovement
 from apps.procurement.models import ( Supplier, PurchaseOrder, PurchaseOrderItem, GoodsReceipt)
 from apps.procurement.services import submit_purchase_order
+from django.utils import timezone
 
 User = get_user_model()
 
@@ -1211,5 +1212,461 @@ class PurchaseOrderCreationAPITests(APITestCase):
 
         self.assertEqual(
             StockMovement.objects.count(),
+            movement_count_before,
+        )
+
+
+class PurchaseOrderUpdateAPITests(APITestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="po-updater@example.com",
+            password="TestPassword123!",
+        )
+
+        self.organization = Organization.objects.create(
+            name="PO Update Electronics",
+            slug="po-update-electronics",
+        )
+
+        self.membership = Membership.objects.create(
+            organization=self.organization,
+            user=self.user,
+            role=Membership.Role.OWNER,
+        )
+
+        self.supplier = Supplier.objects.create(
+            organization=self.organization,
+            name="Original Update Supplier",
+        )
+
+        self.second_supplier = Supplier.objects.create(
+            organization=self.organization,
+            name="Replacement Update Supplier",
+        )
+
+        self.product = Product.objects.create(
+            organization=self.organization,
+            name="Update Laptop",
+        )
+
+        self.variant = ProductVariant.objects.create(
+            organization=self.organization,
+            product=self.product,
+            name="Update Laptop 16GB",
+            sku="UPDATE-LAPTOP-001",
+            unit=ProductVariant.Unit.PIECE,
+            cost_price=Decimal("50000.00"),
+            selling_price=Decimal("60000.00"),
+        )
+
+        self.second_variant = ProductVariant.objects.create(
+            organization=self.organization,
+            product=self.product,
+            name="Update Laptop 32GB",
+            sku="UPDATE-LAPTOP-002",
+            unit=ProductVariant.Unit.PIECE,
+            cost_price=Decimal("60000.00"),
+            selling_price=Decimal("70000.00"),
+        )
+
+        self.purchase_order = PurchaseOrder.objects.create(
+            organization=self.organization,
+            supplier=self.supplier,
+            created_by=self.user,
+            status=PurchaseOrder.Status.DRAFT,
+            expected_delivery_date="2026-12-20",
+            notes="Original notes",
+        )
+
+        self.purchase_order_item = PurchaseOrderItem.objects.create(
+            purchase_order=self.purchase_order,
+            variant=self.variant,
+            quantity_ordered=Decimal("10.000"),
+            unit_cost=Decimal("50000.00"),
+        )
+
+        self.url = reverse(
+            "purchase-order-detail",
+            kwargs={
+                "organization_id": self.organization.id,
+                "pk": self.purchase_order.id,
+            },
+        )
+
+        self.payload = {
+            "supplier_id": str(self.second_supplier.id),
+            "expected_delivery_date": "2026-12-25",
+            "notes": "Updated delivery notes",
+        }
+
+        self.client.force_authenticate(user=self.user)
+
+    def test_owner_can_update_draft_purchase_order(self):
+        response = self.client.patch(
+            self.url,
+            self.payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.supplier_id,
+            self.second_supplier.id,
+        )
+
+        self.assertEqual(
+            str(self.purchase_order.expected_delivery_date),
+            "2026-12-25",
+        )
+
+        self.assertEqual(
+            self.purchase_order.notes,
+            "Updated delivery notes",
+        )
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.DRAFT,
+        )
+
+    def test_manager_can_update_draft_purchase_order(self):
+        self.membership.role = Membership.Role.MANAGER
+        self.membership.save(update_fields=["role"])
+
+        response = self.client.patch(
+            self.url,
+            {"notes": "Manager updated notes"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.notes,
+            "Manager updated notes",
+        )
+
+    def test_sales_role_cannot_update_purchase_order(self):
+        self.membership.role = Membership.Role.SALES
+        self.membership.save(update_fields=["role"])
+
+        response = self.client.patch(
+            self.url,
+            {"notes": "Unauthorized update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.notes,
+            "Original notes",
+        )
+
+    def test_inventory_role_cannot_update_purchase_order(self):
+        self.membership.role = Membership.Role.INVENTORY
+        self.membership.save(update_fields=["role"])
+
+        response = self.client.patch(
+            self.url,
+            {"notes": "Unauthorized update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_empty_patch_is_rejected(self):
+        response = self.client.patch(
+            self.url,
+            {},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_ordered_purchase_order_cannot_be_updated(self):
+        self.purchase_order.status = PurchaseOrder.Status.ORDERED
+        self.purchase_order.order_number = "PO-2026-000001"
+        self.purchase_order.submitted_at = timezone.now()
+        self.purchase_order.ordered_at = timezone.now()
+        self.purchase_order.save()
+
+        response = self.client.patch(
+            self.url,
+            {"notes": "Attempted update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.notes,
+            "Original notes",
+        )
+
+    def test_omitting_items_preserves_existing_items(self):
+        response = self.client.patch(
+            self.url,
+            {"notes": "Header only update"},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            self.purchase_order.items.count(),
+            1,
+        )
+
+        item = self.purchase_order.items.get()
+
+        self.assertEqual(item.variant_id, self.variant.id)
+        self.assertEqual(item.quantity_ordered, Decimal("10.000"))
+
+
+    def test_supplied_items_replace_existing_items(self):
+        response = self.client.patch(
+            self.url,
+            {
+                "items": [
+                    {
+                        "variant_id": str(self.second_variant.id),
+                        "quantity_ordered": "5.000",
+                        "unit_cost": "60000.00",
+                    }
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        items = list(self.purchase_order.items.all())
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].variant_id, self.second_variant.id)
+        self.assertEqual(items[0].quantity_ordered, Decimal("5.000"))
+
+
+    def test_empty_items_list_is_rejected(self):
+        response = self.client.patch(
+            self.url,
+            {"items": []},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(self.purchase_order.items.count(), 1)
+
+
+    def test_duplicate_variants_are_rejected(self):
+        response = self.client.patch(
+            self.url,
+            {
+                "items": [
+                    {
+                        "variant_id": str(self.variant.id),
+                        "quantity_ordered": "5.000",
+                        "unit_cost": "50000.00",
+                    },
+                    {
+                        "variant_id": str(self.variant.id),
+                        "quantity_ordered": "3.000",
+                        "unit_cost": "50000.00",
+                    },
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.assertEqual(self.purchase_order.items.count(), 1)
+
+
+    def test_foreign_organization_supplier_is_rejected(self):
+        foreign_organization = Organization.objects.create(
+            name="Foreign Electronics",
+            slug="foreign-electronics",
+        )
+
+        foreign_supplier = Supplier.objects.create(
+            organization=foreign_organization,
+            name="Foreign Supplier",
+        )
+
+        response = self.client.patch(
+            self.url,
+            {"supplier_id": str(foreign_supplier.id)},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.supplier_id,
+            self.supplier.id,
+        )
+
+
+    def test_foreign_organization_purchase_order_returns_404(self):
+        foreign_organization = Organization.objects.create(
+            name="Another Electronics",
+            slug="another-electronics",
+        )
+
+        foreign_supplier = Supplier.objects.create(
+            organization=foreign_organization,
+            name="Another Supplier",
+        )
+
+        foreign_order = PurchaseOrder.objects.create(
+            organization=foreign_organization,
+            supplier=foreign_supplier,
+            created_by=self.user,
+            status=PurchaseOrder.Status.DRAFT,
+        )
+
+        foreign_url = reverse(
+            "purchase-order-detail",
+            kwargs={
+                "organization_id": self.organization.id,
+                "pk": foreign_order.id,
+            },
+        )
+
+        response = self.client.patch(
+            foreign_url,
+            {"notes": "Unauthorized tenant update"},
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+
+    def test_invalid_item_rolls_back_header_changes(self):
+        self.second_variant.is_active = False
+        self.second_variant.save(update_fields=["is_active"])
+
+        response = self.client.patch(
+            self.url,
+            {
+                "supplier_id": str(self.second_supplier.id),
+                "notes": "This update must roll back",
+                "items": [
+                    {
+                        "variant_id": str(self.second_variant.id),
+                        "quantity_ordered": "5.000",
+                        "unit_cost": "60000.00",
+                    }
+                ],
+            },
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.supplier_id,
+            self.supplier.id,
+        )
+
+        self.assertEqual(
+            self.purchase_order.notes,
+            "Original notes",
+        )
+
+        self.assertEqual(self.purchase_order.items.count(), 1)
+
+        self.assertEqual(
+            self.purchase_order.items.get().variant_id,
+            self.variant.id,
+        )
+
+
+    def test_update_does_not_modify_inventory(self):
+        balance_count_before = InventoryBalance.objects.filter(
+            organization=self.organization,
+        ).count()
+
+        movement_count_before = StockMovement.objects.filter(
+            organization=self.organization,
+        ).count()
+
+        response = self.client.patch(
+            self.url,
+            {
+                "items": [
+                    {
+                        "variant_id": str(self.second_variant.id),
+                        "quantity_ordered": "5.000",
+                        "unit_cost": "60000.00",
+                    }
+                ]
+            },
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        self.assertEqual(
+            InventoryBalance.objects.filter(
+                organization=self.organization,
+            ).count(),
+            balance_count_before,
+        )
+
+        self.assertEqual(
+            StockMovement.objects.filter(
+                organization=self.organization,
+            ).count(),
             movement_count_before,
         )

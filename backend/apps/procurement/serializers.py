@@ -114,3 +114,26 @@ class PurchaseOrderCreateSerializer(serializers.Serializer):
             )
 
         return items
+
+
+class PurchaseOrderUpdateSerializer(serializers.Serializer):
+    supplier_id = serializers.UUIDField(required=False)
+    expected_delivery_date = serializers.DateField( required=False, allow_null=True,)
+    notes = serializers.CharField( required=False, allow_blank=True,)
+    items = PurchaseOrderCreateItemSerializer( many=True, required=False, allow_empty=False, )
+
+    def validate_items(self, items):
+        variant_ids = [item["variant_id"] for item in items]
+
+        if len(variant_ids) != len(set(variant_ids)):
+            raise serializers.ValidationError(
+                "A product variant cannot appear twice "
+                "in one purchase order."
+            )
+        return items
+
+    def validate(self, attrs):
+        if not attrs:
+            raise serializers.ValidationError("At least one field must be provided for an update.")
+
+        return attrs

@@ -435,3 +435,217 @@ def create_purchase_order( *, organization, created_by, supplier_id, items, expe
         purchase_order_item.save()
 
     return purchase_order
+
+
+@transaction.atomic
+def update_draft_purchase_order(
+    *,
+    organization,
+    purchase_order_id,
+    updated_by,
+    validated_data,
+):
+    """
+    Update a draft purchase order.
+
+    Responsibilities:
+    - Lock the purchase order.
+    - Verify organization membership and permissions.
+    - Allow updates only while the PO is a draft.
+    - Update only supplied header fields.
+    - Replace items only when the items key is supplied.
+    - Prevent modification of items referenced by goods receipts.
+    - Roll back the entire update if any operation fails.
+    """
+
+    # 1. Validate organization and user.
+    if not organization.is_active:
+        raise ValidationError("Organization is inactive.")
+
+    if not updated_by.is_active:
+        raise ValidationError("User account is inactive.")
+
+    membership = Membership.objects.filter(
+        organization=organization,
+        user=updated_by,
+        is_active=True,
+    ).first()
+
+    if membership is None:
+        raise ValidationError(
+            "User is not an active member of this organization."
+        )
+
+    if membership.role not in [
+        Membership.Role.OWNER,
+        Membership.Role.MANAGER,
+    ]:
+        raise ValidationError(
+            "Only owners and managers can update purchase orders."
+        )
+
+    # 2. Lock and retrieve the purchase order.
+    try:
+        purchase_order = (
+            PurchaseOrder.objects.select_for_update()
+            .get(
+                id=purchase_order_id,
+                organization=organization,
+            )
+        )
+    except PurchaseOrder.DoesNotExist:
+        raise ValidationError("Purchase order does not exist.")
+
+    # 3. Only draft purchase orders can be updated.
+    if purchase_order.status != PurchaseOrder.Status.DRAFT:
+        raise ValidationError(
+            "Only draft purchase orders can be updated."
+        )
+
+    # 4. Update supplier if supplied.
+    if "supplier_id" in validated_data:
+        try:
+            supplier = (
+                Supplier.objects.select_for_update()
+                .get(
+                    id=validated_data["supplier_id"],
+                    organization=organization,
+                    is_active=True,
+                )
+            )
+        except Supplier.DoesNotExist:
+            raise ValidationError(
+                "Supplier does not exist, is inactive, or "
+                "does not belong to this organization."
+            )
+
+        purchase_order.supplier = supplier
+
+    # 5. Update other supplied header fields.
+    if "expected_delivery_date" in validated_data:
+        purchase_order.expected_delivery_date = (
+            validated_data["expected_delivery_date"]
+        )
+
+    if "notes" in validated_data:
+        purchase_order.notes = validated_data["notes"]
+
+    # 6. Replace items only if the request contains the items key.
+    if "items" in validated_data:
+        items = validated_data["items"]
+
+        if not isinstance(items, list) or not items:
+            raise ValidationError(
+                "A purchase order must contain at least one item."
+            )
+
+        # Existing items referenced by receipts must never be deleted.
+        if purchase_order.items.filter(
+            goods_receipt_items__isnull=False
+        ).exists():
+            raise ValidationError(
+                "Purchase order items referenced by goods receipts "
+                "cannot be replaced."
+            )
+
+        # Validate item structure and collect variant IDs.
+        variant_ids = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValidationError(
+                    "Invalid purchase order item."
+                )
+
+            variant_id = item.get("variant_id")
+
+            if not variant_id:
+                raise ValidationError(
+                    "Each item requires a variant."
+                )
+
+            variant_ids.append(variant_id)
+
+        # Reject duplicate variants.
+        if len(variant_ids) != len(set(variant_ids)):
+            raise ValidationError(
+                "A product variant cannot appear twice "
+                "in one purchase order."
+            )
+
+        # 7. Lock and validate variants.
+        variants = (
+            ProductVariant.objects.select_for_update()
+            .filter(
+                id__in=variant_ids,
+                organization=organization,
+                is_active=True,
+            )
+        )
+
+        variants_by_id = {
+            variant.id: variant for variant in variants
+        }
+
+        if len(variants_by_id) != len(variant_ids):
+            raise ValidationError(
+                "One or more variants do not exist, are inactive, "
+                "or do not belong to this organization."
+            )
+
+        # 8. Validate and normalize item values before deletion.
+        validated_items = []
+
+        for item in items:
+            try:
+                quantity = Decimal(
+                    str(item["quantity_ordered"])
+                )
+                unit_cost = Decimal(
+                    str(item["unit_cost"])
+                )
+            except (
+                KeyError,
+                TypeError,
+                ValueError,
+                InvalidOperation,
+            ):
+                raise ValidationError(
+                    "Each item requires a valid quantity and unit cost."
+                )
+
+            if not quantity.is_finite() or quantity <= Decimal("0"):
+                raise ValidationError(
+                    "Quantity ordered must be greater than zero."
+                )
+
+            if not unit_cost.is_finite() or unit_cost < Decimal("0"):
+                raise ValidationError(
+                    "Unit cost cannot be negative."
+                )
+
+            validated_items.append({
+                "variant": variants_by_id[item["variant_id"]],
+                "quantity_ordered": quantity,
+                "unit_cost": unit_cost,
+            })
+
+        # 9. Replace the complete item collection.
+        purchase_order.items.all().delete()
+
+        for item_data in validated_items:
+            purchase_order_item = PurchaseOrderItem(
+                purchase_order=purchase_order,
+                variant=item_data["variant"],
+                quantity_ordered=item_data["quantity_ordered"],
+                unit_cost=item_data["unit_cost"],
+            )
+
+            purchase_order_item.full_clean()
+            purchase_order_item.save()
+
+    # 10. Validate and save the updated purchase order.
+    purchase_order.full_clean()
+    purchase_order.save()
+
+    return purchase_order
