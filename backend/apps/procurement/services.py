@@ -12,6 +12,49 @@ import json
 from django.db import IntegrityError
 from apps.products.models import ProductVariant
 
+PURCHASE_ORDER_ALLOWED_TRANSITIONS = {
+    PurchaseOrder.Status.DRAFT: {
+        PurchaseOrder.Status.ORDERED,
+        PurchaseOrder.Status.CANCELLED,
+    },
+    PurchaseOrder.Status.ORDERED: {
+        PurchaseOrder.Status.PARTIALLY_RECEIVED,
+        PurchaseOrder.Status.RECEIVED,
+        PurchaseOrder.Status.CANCELLED,
+    },
+    PurchaseOrder.Status.PARTIALLY_RECEIVED: {
+        PurchaseOrder.Status.PARTIALLY_RECEIVED,
+        PurchaseOrder.Status.RECEIVED,
+        PurchaseOrder.Status.CANCELLED,
+    },
+    PurchaseOrder.Status.RECEIVED: set(),
+    PurchaseOrder.Status.CANCELLED: set(),
+}
+
+
+def transition_purchase_order_status(*, purchase_order, new_status):
+    """
+    Validate and apply an allowed purchase-order status transition.
+
+    Persistence is handled by the calling service.
+    """
+    current_status = purchase_order.status
+
+    allowed_statuses = PURCHASE_ORDER_ALLOWED_TRANSITIONS.get(
+        current_status,
+        set(),
+    )
+
+    if new_status not in allowed_statuses:
+        raise ValidationError(
+            f"Cannot transition purchase order from "
+            f"{current_status} to {new_status}."
+        )
+
+    purchase_order.status = new_status
+
+    return purchase_order
+
 @transaction.atomic
 def submit_purchase_order(purchase_order_id):
     """
@@ -81,7 +124,10 @@ def submit_purchase_order(purchase_order_id):
 
     # Update the purchase order.
     purchase_order.order_number = order_number
-    purchase_order.status = PurchaseOrder.Status.ORDERED
+    transition_purchase_order_status(
+        purchase_order=purchase_order,
+        new_status=PurchaseOrder.Status.ORDERED,
+    )
     purchase_order.submitted_at = now
     purchase_order.ordered_at = now
 
@@ -342,7 +388,16 @@ def receive_purchase_order( *, purchase_order_id, received_by, items, supplier_r
 
     # 8. Recalculate purchase-order status.
     fully_received = all( received_totals[str(order_item.id)] >= order_item.quantity_ordered for order_item in purchase_order_items)
-    purchase_order.status = ( PurchaseOrder.Status.RECEIVED if fully_received else PurchaseOrder.Status.PARTIALLY_RECEIVED)
+    new_status = (
+        PurchaseOrder.Status.RECEIVED
+        if fully_received
+        else PurchaseOrder.Status.PARTIALLY_RECEIVED
+    )
+
+    transition_purchase_order_status(
+        purchase_order=purchase_order,
+        new_status=new_status,
+    )
     purchase_order.save(update_fields=["status", "updated_at"])
 
     if return_created:
@@ -730,7 +785,10 @@ def cancel_purchase_order(
         )
 
     # 6. Record cancellation audit information.
-    purchase_order.status = PurchaseOrder.Status.CANCELLED
+    transition_purchase_order_status(
+        purchase_order=purchase_order,
+        new_status=PurchaseOrder.Status.CANCELLED,
+    )
     purchase_order.cancelled_at = timezone.now()
     purchase_order.cancelled_by = cancelled_by
     purchase_order.cancellation_reason = reason
