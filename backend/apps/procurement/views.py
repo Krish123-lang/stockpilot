@@ -6,12 +6,12 @@ from rest_framework.response import Response
 from apps.organizations.models import Membership
 from apps.organizations.permissions import ( IsActiveOrganizationMember, HasOrganizationRole)
 from apps.procurement.models import PurchaseOrder, PurchaseOrderItem
-from apps.procurement.services import receive_purchase_order, create_purchase_order, update_draft_purchase_order
+from apps.procurement.services import receive_purchase_order, create_purchase_order, update_draft_purchase_order, cancel_purchase_order
 from django.db.models import Q, Prefetch
 from rest_framework import mixins, status, viewsets
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.viewsets import GenericViewSet
-from apps.procurement.serializers import ( PurchaseOrderListSerializer, PurchaseOrderDetailSerializer, PurchaseOrderCreateSerializer,  GoodsReceiptCreateSerializer, GoodsReceiptResponseSerializer, PurchaseOrderUpdateSerializer)
+from apps.procurement.serializers import ( PurchaseOrderListSerializer, PurchaseOrderDetailSerializer, PurchaseOrderCreateSerializer,  GoodsReceiptCreateSerializer, GoodsReceiptResponseSerializer, PurchaseOrderUpdateSerializer, PurchaseOrderCancellationSerializer,)
 
 class GoodsReceiptViewSet(viewsets.GenericViewSet):
     permission_classes = [ IsAuthenticated, IsActiveOrganizationMember, HasOrganizationRole, ]
@@ -118,6 +118,10 @@ class PurchaseOrderViewSet(
             Membership.Role.OWNER,
             Membership.Role.MANAGER,
         ],
+        "cancel": [
+            Membership.Role.OWNER,
+            Membership.Role.MANAGER,
+        ],
     }
 
     @property
@@ -171,6 +175,9 @@ class PurchaseOrderViewSet(
 
         if self.action == "retrieve":
             return PurchaseOrderDetailSerializer
+
+        if self.action == "cancel":
+            return PurchaseOrderCancellationSerializer
 
         return PurchaseOrderListSerializer
 
@@ -290,6 +297,51 @@ class PurchaseOrderViewSet(
 
         response_serializer = PurchaseOrderDetailSerializer(
             updated_purchase_order,
+            context=self.get_serializer_context(),
+        )
+
+        return Response(
+            response_serializer.data,
+            status=status.HTTP_200_OK,
+        )
+
+    def cancel(self, request, *args, **kwargs):
+        purchase_order = self.get_object()
+
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            cancel_purchase_order(
+                organization=self.organization,
+                purchase_order_id=purchase_order.id,
+                cancelled_by=request.user,
+                reason=serializer.validated_data["reason"],
+            )
+        except DjangoValidationError as exc:
+            if hasattr(exc, "message_dict"):
+                raise DRFValidationError(exc.message_dict)
+            raise DRFValidationError(exc.messages)
+
+        purchase_order = (
+            PurchaseOrder.objects
+            .filter(
+                id=purchase_order.id,
+                organization=self.organization,
+            )
+            .select_related(
+                "supplier",
+                "created_by",
+                "cancelled_by",
+            )
+            .prefetch_related(
+                "items__variant__product",
+            )
+            .get()
+        )
+
+        response_serializer = PurchaseOrderDetailSerializer(
+            purchase_order,
             context=self.get_serializer_context(),
         )
 

@@ -6,8 +6,8 @@ from rest_framework.test import APITestCase
 from apps.organizations.models import Organization, Membership
 from apps.products.models import Product, ProductVariant
 from apps.inventory.models import InventoryBalance, StockMovement
-from apps.procurement.models import ( Supplier, PurchaseOrder, PurchaseOrderItem, GoodsReceipt)
-from apps.procurement.services import submit_purchase_order
+from apps.procurement.models import ( Supplier, PurchaseOrder, PurchaseOrderItem, GoodsReceipt, GoodsReceiptItem)
+from apps.procurement.services import submit_purchase_order, receive_purchase_order
 from django.utils import timezone
 
 User = get_user_model()
@@ -1669,4 +1669,437 @@ class PurchaseOrderUpdateAPITests(APITestCase):
                 organization=self.organization,
             ).count(),
             movement_count_before,
+        )
+
+
+class PurchaseOrderCancellationAPITests(APITestCase):
+
+    def setUp(self):
+        self.user = User.objects.create_user(
+            email="po-canceller@example.com",
+            password="TestPassword123!",
+        )
+
+        self.organization = Organization.objects.create(
+            name="PO Cancellation Electronics",
+            slug="po-cancellation-electronics",
+        )
+
+        self.membership = Membership.objects.create(
+            organization=self.organization,
+            user=self.user,
+            role=Membership.Role.OWNER,
+        )
+
+        self.supplier = Supplier.objects.create(
+            organization=self.organization,
+            name="Cancellation Supplier",
+        )
+
+        self.product = Product.objects.create(
+            organization=self.organization,
+            name="Cancellation Laptop",
+        )
+
+        self.variant = ProductVariant.objects.create(
+            organization=self.organization,
+            product=self.product,
+            name="Cancellation Laptop 16GB",
+            sku="CANCEL-LAPTOP-001",
+            unit=ProductVariant.Unit.PIECE,
+            cost_price=Decimal("50000.00"),
+            selling_price=Decimal("60000.00"),
+        )
+
+        self.purchase_order = PurchaseOrder.objects.create(
+            organization=self.organization,
+            supplier=self.supplier,
+            created_by=self.user,
+            status=PurchaseOrder.Status.DRAFT,
+        )
+
+        self.order_item = PurchaseOrderItem.objects.create(
+            purchase_order=self.purchase_order,
+            variant=self.variant,
+            quantity_ordered=Decimal("10.000"),
+            unit_cost=Decimal("50000.00"),
+        )
+
+        self.url = reverse(
+            "purchase-order-cancel",
+            kwargs={
+                "organization_id": self.organization.id,
+                "pk": self.purchase_order.id,
+            },
+        )
+
+        self.payload = {
+            "reason": "Supplier could not fulfill the order."
+        }
+
+        self.client.force_authenticate(user=self.user)
+
+    def cancel(self, payload=None):
+        return self.client.post(
+            self.url,
+            payload if payload is not None else self.payload,
+            format="json",
+        )
+
+    def receive(self, quantity):
+        # Submit the draft before receiving goods.
+        if self.purchase_order.status == PurchaseOrder.Status.DRAFT:
+            self.purchase_order = submit_purchase_order(
+                self.purchase_order.id
+            )
+
+        return receive_purchase_order(
+            purchase_order_id=self.purchase_order.id,
+            received_by=self.user,
+            items=[
+                {
+                    "purchase_order_item_id": str(
+                        self.order_item.id
+                    ),
+                    "quantity_received": str(quantity),
+                }
+            ],
+        )
+
+    def test_owner_can_cancel_draft_purchase_order(self):
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.CANCELLED,
+        )
+
+    def test_manager_can_cancel_draft_purchase_order(self):
+        self.membership.role = Membership.Role.MANAGER
+        self.membership.save(update_fields=["role"])
+
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.CANCELLED,
+        )
+
+    def test_sales_member_cannot_cancel_purchase_order(self):
+        self.membership.role = Membership.Role.SALES
+        self.membership.save(update_fields=["role"])
+
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_inventory_member_cannot_cancel_purchase_order(self):
+        self.membership.role = Membership.Role.INVENTORY
+        self.membership.save(update_fields=["role"])
+
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_403_FORBIDDEN,
+        )
+
+    def test_unauthenticated_user_cannot_cancel_purchase_order(self):
+        self.client.force_authenticate(user=None)
+
+        response = self.cancel()
+
+        self.assertIn(
+            response.status_code,
+            [
+                status.HTTP_401_UNAUTHORIZED,
+                status.HTTP_403_FORBIDDEN,
+            ],
+        )
+
+    def test_missing_reason_is_rejected(self):
+        response = self.cancel({})
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.DRAFT,
+        )
+
+    def test_blank_reason_is_rejected(self):
+        response = self.cancel({"reason": "   "})
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_cancellation_records_audit_information(self):
+        response = self.cancel({
+            "reason": "  Duplicate purchase order.  "
+        })
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.cancelled_by,
+            self.user,
+        )
+
+        self.assertIsNotNone(
+            self.purchase_order.cancelled_at
+        )
+
+        self.assertEqual(
+            self.purchase_order.cancellation_reason,
+            "Duplicate purchase order.",
+        )
+
+    def test_cancellation_preserves_purchase_order_items(self):
+        original_item_count = (
+            PurchaseOrderItem.objects.filter(
+                purchase_order=self.purchase_order
+            ).count()
+        )
+
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.assertEqual(
+            PurchaseOrderItem.objects.filter(
+                purchase_order=self.purchase_order
+            ).count(),
+            original_item_count,
+        )
+
+    def test_ordered_purchase_order_can_be_cancelled(self):
+        self.purchase_order = submit_purchase_order(
+            self.purchase_order.id
+        )
+
+        original_order_number = self.purchase_order.order_number
+        original_submitted_at = self.purchase_order.submitted_at
+
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.CANCELLED,
+        )
+
+        self.assertEqual(
+            self.purchase_order.order_number,
+            original_order_number,
+        )
+
+        self.assertEqual(
+            self.purchase_order.submitted_at,
+            original_submitted_at,
+        )
+
+    def test_partially_received_purchase_order_can_be_cancelled_without_changing_inventory(self):
+        receipt = self.receive("4.000")
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.PARTIALLY_RECEIVED,
+        )
+
+        balance_before = InventoryBalance.objects.get(
+            organization=self.organization,
+            variant=self.variant,
+        )
+
+        on_hand_before = balance_before.quantity_on_hand
+        damaged_before = balance_before.quantity_damaged
+
+        movement_count_before = StockMovement.objects.filter(
+            organization=self.organization,
+            variant=self.variant,
+        ).count()
+
+        receipt_count_before = GoodsReceipt.objects.filter(
+            purchase_order=self.purchase_order
+        ).count()
+
+        receipt_item_count_before = GoodsReceiptItem.objects.filter(
+            goods_receipt__purchase_order=self.purchase_order
+        ).count()
+
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.CANCELLED,
+        )
+
+        balance_after = InventoryBalance.objects.get(
+            organization=self.organization,
+            variant=self.variant,
+        )
+
+        self.assertEqual(
+            balance_after.quantity_on_hand,
+            on_hand_before,
+        )
+
+        self.assertEqual(
+            balance_after.quantity_damaged,
+            damaged_before,
+        )
+
+        self.assertEqual(
+            StockMovement.objects.filter(
+                organization=self.organization,
+                variant=self.variant,
+            ).count(),
+            movement_count_before,
+        )
+
+        self.assertEqual(
+            GoodsReceipt.objects.filter(
+                purchase_order=self.purchase_order
+            ).count(),
+            receipt_count_before,
+        )
+
+        self.assertEqual(
+            GoodsReceiptItem.objects.filter(
+                goods_receipt__purchase_order=self.purchase_order
+            ).count(),
+            receipt_item_count_before,
+        )
+
+        self.assertTrue(
+            GoodsReceipt.objects.filter(id=receipt.id).exists()
+        )
+
+    def test_received_purchase_order_cannot_be_cancelled(self):
+        self.receive("10.000")
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.RECEIVED,
+        )
+
+        response = self.cancel()
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+        self.purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            self.purchase_order.status,
+            PurchaseOrder.Status.RECEIVED,
+        )
+
+    def test_already_cancelled_purchase_order_cannot_be_cancelled_again(self):
+        first_response = self.cancel()
+
+        self.assertEqual(
+            first_response.status_code,
+            status.HTTP_200_OK,
+        )
+
+        second_response = self.cancel()
+
+        self.assertEqual(
+            second_response.status_code,
+            status.HTTP_400_BAD_REQUEST,
+        )
+
+    def test_foreign_organization_purchase_order_returns_404(self):
+        other_organization = Organization.objects.create(
+            name="Other Cancellation Electronics",
+            slug="other-cancellation-electronics",
+        )
+
+        other_supplier = Supplier.objects.create(
+            organization=other_organization,
+            name="Other Supplier",
+        )
+
+        other_purchase_order = PurchaseOrder.objects.create(
+            organization=other_organization,
+            supplier=other_supplier,
+            created_by=self.user,
+        )
+
+        foreign_url = reverse(
+            "purchase-order-cancel",
+            kwargs={
+                "organization_id": self.organization.id,
+                "pk": other_purchase_order.id,
+            },
+        )
+
+        response = self.client.post(
+            foreign_url,
+            self.payload,
+            format="json",
+        )
+
+        self.assertEqual(
+            response.status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        other_purchase_order.refresh_from_db()
+
+        self.assertEqual(
+            other_purchase_order.status,
+            PurchaseOrder.Status.DRAFT,
         )

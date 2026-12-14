@@ -649,3 +649,103 @@ def update_draft_purchase_order(
     purchase_order.save()
 
     return purchase_order
+
+
+@transaction.atomic
+def cancel_purchase_order(
+    *,
+    organization,
+    purchase_order_id,
+    cancelled_by,
+    reason,
+):
+    """
+    Cancel a draft, ordered, or partially received purchase order.
+
+    Cancellation preserves purchase order items and goods receipt history.
+    It does not modify inventory.
+    """
+
+    # 1. Validate organization and user.
+    if not organization.is_active:
+        raise ValidationError("Organization is inactive.")
+
+    if not cancelled_by.is_active:
+        raise ValidationError("Inactive users cannot cancel purchase orders.")
+
+    # 2. Validate active membership and role.
+    membership = Membership.objects.filter(
+        organization=organization,
+        user=cancelled_by,
+        is_active=True,
+    ).first()
+
+    if membership is None:
+        raise ValidationError(
+            "An active organization membership is required."
+        )
+
+    if membership.role not in [
+        Membership.Role.OWNER,
+        Membership.Role.MANAGER,
+    ]:
+        raise ValidationError(
+            "Only owners and managers can cancel purchase orders."
+        )
+
+    # 3. Validate cancellation reason.
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError(
+            "A cancellation reason is required."
+        )
+
+    reason = reason.strip()
+
+    # 4. Lock and retrieve the purchase order within this organization.
+    try:
+        purchase_order = (
+            PurchaseOrder.objects
+            .select_for_update()
+            .get(
+                id=purchase_order_id,
+                organization=organization,
+            )
+        )
+    except PurchaseOrder.DoesNotExist:
+        raise ValidationError(
+            "Purchase order does not exist."
+        )
+
+    # 5. Validate current status.
+    cancellable_statuses = [
+        PurchaseOrder.Status.DRAFT,
+        PurchaseOrder.Status.ORDERED,
+        PurchaseOrder.Status.PARTIALLY_RECEIVED,
+    ]
+
+    if purchase_order.status not in cancellable_statuses:
+        raise ValidationError(
+            "Only draft, ordered, or partially received "
+            "purchase orders can be cancelled."
+        )
+
+    # 6. Record cancellation audit information.
+    purchase_order.status = PurchaseOrder.Status.CANCELLED
+    purchase_order.cancelled_at = timezone.now()
+    purchase_order.cancelled_by = cancelled_by
+    purchase_order.cancellation_reason = reason
+
+    # 7. Validate and persist.
+    purchase_order.full_clean()
+
+    purchase_order.save(
+        update_fields=[
+            "status",
+            "cancelled_at",
+            "cancelled_by",
+            "cancellation_reason",
+            "updated_at",
+        ]
+    )
+
+    return purchase_order

@@ -137,3 +137,11 @@ class PurchaseOrderUpdateSerializer(serializers.Serializer):
             raise serializers.ValidationError("At least one field must be provided for an update.")
 
         return attrs
+
+class PurchaseOrderCancellationSerializer(serializers.Serializer):
+    reason = serializers.CharField(
+        max_length=2000,
+        required=True,
+        allow_blank=False,
+        trim_whitespace=True,
+    )
